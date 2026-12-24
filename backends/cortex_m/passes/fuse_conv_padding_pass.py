@@ -20,6 +20,11 @@ class FuseConvPaddingPass(ExportPass):
             exir_ops.edge.cortex_m.quantized_conv2d_packed_nhwc.default: (True, 6),
             exir_ops.edge.cortex_m.quantized_depthwise_conv2d.default: (False, 7),
             exir_ops.edge.cortex_m.quantized_depthwise_conv2d_nhwc.default: (True, 7),
+            exir_ops.edge.cortex_m.quantized_depthwise_conv2d_s4.default: (False, 7),
+            exir_ops.edge.cortex_m.quantized_depthwise_conv2d_s4_nhwc.default: (
+                True,
+                7,
+            ),
         }
         modified = False
         for node in graph_module.graph.nodes:

@@ -1762,6 +1762,190 @@ def quantized_depthwise_conv2d_nhwc_impl(
     return nchw.permute(0, 2, 3, 1).contiguous()
 
 
+# Int4 depthwise weights are packed two per byte into a 1-D tensor (see
+# utils.pack_int4). filter_shape preserves the logical IHWO dimensions.
+_DEPTHWISE_CONV2D_S4_ARGS = (
+    "Tensor input, Tensor weight, Tensor? bias, int[] stride, int[] padding, "
+    "int[] dilation, int depth_multiplier, int input_offset, int output_offset, "
+    "Tensor requantize_multipliers, Tensor requantize_shifts, "
+    "int activation_min, int activation_max, Tensor scratch, *, int[] filter_shape"
+)
+for _name in ("quantized_depthwise_conv2d_s4", "quantized_depthwise_conv2d_s4_nhwc"):
+    lib.define(f"{_name}({_DEPTHWISE_CONV2D_S4_ARGS}) -> Tensor")
+    lib.define(
+        f"{_name}.out({_DEPTHWISE_CONV2D_S4_ARGS}, Tensor(a!) out) -> Tensor(a!)"
+    )
+
+
+def _check_depthwise_s4_weight(
+    weight: torch.Tensor, filter_shape: Sequence[int]
+) -> None:
+    if (
+        len(filter_shape) != 4
+        or min(filter_shape) <= 0
+        or weight.dim() != 1
+        or weight.numel() != (math.prod(filter_shape) + 1) // 2
+    ):
+        raise ValueError(
+            "quantized_depthwise_conv2d_s4: weight must be 1-D and hold two int4 "
+            f"values per byte for a 4-D filter_shape, got {tuple(weight.shape)} "
+            f"for {tuple(filter_shape)}"
+        )
+
+
+@register_fake("cortex_m::quantized_depthwise_conv2d_s4")  # type: ignore[misc]
+def quantized_depthwise_conv2d_s4_meta(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: Sequence[int],
+    padding: Sequence[int],
+    dilation: Sequence[int],
+    depth_multiplier: int,
+    input_offset: int,
+    output_offset: int,
+    requantize_multipliers: torch.Tensor,
+    requantize_shifts: torch.Tensor,
+    activation_min: int,
+    activation_max: int,
+    scratch: torch.Tensor,
+    *,
+    filter_shape: Sequence[int],
+) -> torch.Tensor:
+    _check_depthwise_s4_weight(weight, filter_shape)
+    return quantized_depthwise_conv2d_meta(
+        input,
+        weight.new_empty(tuple(filter_shape)),
+        bias,
+        stride,
+        padding,
+        dilation,
+        depth_multiplier,
+        input_offset,
+        output_offset,
+        requantize_multipliers,
+        requantize_shifts,
+        activation_min,
+        activation_max,
+        scratch,
+    )
+
+
+@impl(lib, "quantized_depthwise_conv2d_s4", "CompositeExplicitAutograd")  # type: ignore[misc]
+def quantized_depthwise_conv2d_s4_impl(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: Sequence[int],
+    padding: Sequence[int],
+    dilation: Sequence[int],
+    depth_multiplier: int,
+    input_offset: int,
+    output_offset: int,
+    requantize_multipliers: torch.Tensor,
+    requantize_shifts: torch.Tensor,
+    activation_min: int,
+    activation_max: int,
+    scratch: torch.Tensor,
+    *,
+    filter_shape: Sequence[int],
+) -> torch.Tensor:
+    _check_depthwise_s4_weight(weight, filter_shape)
+    return quantized_depthwise_conv2d_impl(
+        input,
+        unpack_int4(weight, filter_shape),
+        bias,
+        stride,
+        padding,
+        dilation,
+        depth_multiplier,
+        input_offset,
+        output_offset,
+        requantize_multipliers,
+        requantize_shifts,
+        activation_min,
+        activation_max,
+        scratch,
+    )
+
+
+@register_fake("cortex_m::quantized_depthwise_conv2d_s4_nhwc")  # type: ignore[misc]
+@experimental(_EXPLICIT_LAYOUT_EXPERIMENTAL)  # type: ignore[misc]
+def quantized_depthwise_conv2d_s4_nhwc_meta(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: Sequence[int],
+    padding: Sequence[int],
+    dilation: Sequence[int],
+    depth_multiplier: int,
+    input_offset: int,
+    output_offset: int,
+    requantize_multipliers: torch.Tensor,
+    requantize_shifts: torch.Tensor,
+    activation_min: int,
+    activation_max: int,
+    scratch: torch.Tensor,
+    *,
+    filter_shape: Sequence[int],
+) -> torch.Tensor:
+    _check_depthwise_s4_weight(weight, filter_shape)
+    return quantized_depthwise_conv2d_nhwc_meta(
+        input,
+        weight.new_empty(tuple(filter_shape)),
+        bias,
+        stride,
+        padding,
+        dilation,
+        depth_multiplier,
+        input_offset,
+        output_offset,
+        requantize_multipliers,
+        requantize_shifts,
+        activation_min,
+        activation_max,
+        scratch,
+    )
+
+
+@impl(lib, "quantized_depthwise_conv2d_s4_nhwc", "CompositeExplicitAutograd")  # type: ignore[misc]
+def quantized_depthwise_conv2d_s4_nhwc_impl(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    stride: Sequence[int],
+    padding: Sequence[int],
+    dilation: Sequence[int],
+    depth_multiplier: int,
+    input_offset: int,
+    output_offset: int,
+    requantize_multipliers: torch.Tensor,
+    requantize_shifts: torch.Tensor,
+    activation_min: int,
+    activation_max: int,
+    scratch: torch.Tensor,
+    *,
+    filter_shape: Sequence[int],
+) -> torch.Tensor:
+    _check_depthwise_s4_weight(weight, filter_shape)
+    return quantized_depthwise_conv2d_nhwc_impl(
+        input,
+        unpack_int4(weight, filter_shape),
+        bias,
+        stride,
+        padding,
+        dilation,
+        depth_multiplier,
+        input_offset,
+        output_offset,
+        requantize_multipliers,
+        requantize_shifts,
+        activation_min,
+        activation_max,
+        scratch,
+    )
+
+
 # ===================================================================
 # QUANTIZED TRANSPOSE_CONV2D OPERATION DEFINITION
 # ===================================================================

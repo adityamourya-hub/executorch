@@ -134,6 +134,7 @@ def cmsis_nn_depthwise_conv_buffer_size(
     backend: cmsis_nn.Backend,
     conv_node: torch.fx.Node,
     nhwc_logical: bool = False,
+    data_type: cmsis_nn.DataType = cmsis_nn.DataType.A8W8,
 ) -> list[int]:
     (
         input_nhwc,
@@ -145,6 +146,9 @@ def cmsis_nn_depthwise_conv_buffer_size(
     ) = _get_common_conv_buffer_size_inputs(
         conv_node=conv_node, nhwc_logical=nhwc_logical
     )
+    filter_shape = conv_node.kwargs.get("filter_shape")
+    if filter_shape is not None:
+        weight_shape = list(cast(Sequence[int], filter_shape))
     depth_multiplier = cast(int, conv_node.args[6])
     input_offset = cast(int, conv_node.args[7])
     output_offset = cast(int, conv_node.args[8])
@@ -159,7 +163,7 @@ def cmsis_nn_depthwise_conv_buffer_size(
         int(
             cmsis_nn.depthwise_conv_wrapper_buffer_size(
                 backend,
-                cmsis_nn.DataType.A8W8,
+                data_type,
                 input_nhwc=input_nhwc,
                 filter_nhwc=filter_nhwc,
                 output_nhwc=output_nhwc,
@@ -303,6 +307,14 @@ _target_to_buffer_sizes_registry: dict[Any, BufferSizeFunction] = {
     exir_ops.edge.cortex_m.quantized_depthwise_conv2d.default: cmsis_nn_depthwise_conv_buffer_size,
     exir_ops.edge.cortex_m.quantized_depthwise_conv2d_nhwc.default: partial(
         cmsis_nn_depthwise_conv_buffer_size, nhwc_logical=True
+    ),
+    exir_ops.edge.cortex_m.quantized_depthwise_conv2d_s4.default: partial(
+        cmsis_nn_depthwise_conv_buffer_size, data_type=cmsis_nn.DataType.A8W4
+    ),
+    exir_ops.edge.cortex_m.quantized_depthwise_conv2d_s4_nhwc.default: partial(
+        cmsis_nn_depthwise_conv_buffer_size,
+        nhwc_logical=True,
+        data_type=cmsis_nn.DataType.A8W4,
     ),
     exir_ops.edge.cortex_m.quantized_batch_matmul.default: cmsis_nn_batch_matmul_buffer_size,
     exir_ops.edge.cortex_m.quantized_transpose_conv2d.default: cmsis_nn_transpose_conv_buffer_size,

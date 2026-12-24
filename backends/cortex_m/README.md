@@ -65,9 +65,8 @@ quantizer = CortexMQuantizer().set_node_target(
 )
 ```
 
-Use this preset for linear only. Convolutions have no packed int4 path yet, so
-targeting one limits its weights to the 4-bit range but still stores them as
-int8, losing precision without saving space.
+CMSIS-NN has no per-channel int4 linear kernel, so linear needs this per-tensor
+preset.
 
 Run the packing, lowering, and reference tests from the repository root.
 
@@ -77,6 +76,25 @@ python -m pytest backends/cortex_m/test/ops/test_linear.py -k 'int4 or s4 or dia
 
 The `cortex_m_kernel_tests` target also checks packed s4 output against an
 integer reference and rejects malformed buffers.
+
+## Packed W4A8 depthwise convolution
+
+`INT4_PER_CHANNEL_CONFIG` quantizes depthwise convolution weights to `[-7, 7]`
+per output channel. Lowering packs the `[1, H, W, C_OUT]` filter as above and
+dispatches to CMSIS-NN `arm_depthwise_conv_wrapper_s4`.
+
+```python
+quantizer = CortexMQuantizer().set_node_target(
+    torch.ops.aten.conv2d.default, INT4_PER_CHANNEL_CONFIG
+)
+```
+
+Only depthwise convolutions with batch size 1 are packed. The preset keeps the
+weights of every other convolution in the int8 range, so it is safe on models
+that mix depthwise and pointwise convolutions.
+
+CMSIS-NN only has SIMD int4 kernels for a channel multiplier of 1 without
+dilation. Other depthwise convolutions save the same space but run scalar code.
 
 ## Supported operators
 Refer to `backends/cortex_m/test/ops` for currently supported accelerated ops/dtypes. Additionally, the quantizer targets pure "data-movement ops" such as data copies, slicing and concatenations to use quantized dtypes using the portable-kernels operator library.

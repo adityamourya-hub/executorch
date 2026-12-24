@@ -185,6 +185,129 @@ TEST_F(Conv2dTest, DepthMultiplierKeepsEachInputChannelsFiltersTogether) {
 }
 
 // cppcheck-suppress syntaxError
+TEST_F(Conv2dTest, PackedInt4DepthwiseMatchesInt8) {
+  // Odd filter sizes shift the nibble that each kernel position starts in.
+  constexpr int64_t padding[] = {1, 1};
+  for (const int channels : {1, 4, 5, 19}) {
+    for (const int multiplier : {1, 2, 3}) {
+      for (const int kernel : {1, 2, 3}) {
+        for (const int step : {1, 2}) {
+          const int64_t dilation[] = {step, step};
+          const int out_channels = channels * multiplier;
+          const int out_size = 7 + 2 - step * (kernel - 1);
+          const int count = kernel * kernel * out_channels;
+          auto input = i8.zeros({1, 7, 7, channels});
+          for (int i = 0; i < input.numel(); ++i) {
+            input.mutable_data_ptr<int8_t>()[i] = (i * 37) % 256 - 128;
+          }
+          auto weight = i8.zeros({1, kernel, kernel, out_channels});
+          auto packed = i8.zeros({(count + 1) / 2});
+          for (int i = 0; i < count; ++i) {
+            const int value = (i * 11) % 16 - 8;
+            weight.mutable_data_ptr<int8_t>()[i] = value;
+            packed.mutable_data_ptr<int8_t>()[i / 2] |=
+                static_cast<int8_t>((value & 0x0F) << (i % 2 * 4));
+          }
+          auto bias = i32.zeros({out_channels});
+          auto shifts = i32.zeros({out_channels});
+          for (int i = 0; i < out_channels; ++i) {
+            bias.mutable_data_ptr<int32_t>()[i] = 50 * i - 200;
+            shifts.mutable_data_ptr<int32_t>()[i] = -(i % 5);
+          }
+          const auto multipliers = i32.full({out_channels}, 1 << 30);
+          // Larger than any shape here needs on any target.
+          auto scratch = i8.zeros({8192});
+          auto expected = i8.zeros({1, out_size, out_size, out_channels});
+          auto out = i8.zeros({1, out_size, out_size, out_channels});
+          KernelRuntimeContext int8_ctx;
+          cortex_m::native::quantized_depthwise_conv2d_nhwc_out(
+              int8_ctx,
+              input,
+              weight,
+              bias,
+              unit,
+              padding,
+              dilation,
+              multiplier,
+              3,
+              -5,
+              multipliers,
+              shifts,
+              -128,
+              127,
+              scratch,
+              expected);
+          ASSERT_EQ(int8_ctx.failure_state(), Error::Ok);
+          const int64_t filter_shape[] = {1, kernel, kernel, out_channels};
+          KernelRuntimeContext int4_ctx;
+          cortex_m::native::quantized_depthwise_conv2d_s4_nhwc_out(
+              int4_ctx,
+              input,
+              packed,
+              bias,
+              unit,
+              padding,
+              dilation,
+              multiplier,
+              3,
+              -5,
+              multipliers,
+              shifts,
+              -128,
+              127,
+              scratch,
+              filter_shape,
+              out);
+          ASSERT_EQ(int4_ctx.failure_state(), Error::Ok);
+          EXPECT_TENSOR_EQ(out, expected);
+        }
+      }
+    }
+  }
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(Conv2dTest, PackedInt4DepthwiseRejectsInvalidWeights) {
+  auto input = i8.zeros_channels_last({1, 3, 2, 2});
+  constexpr int64_t filter_shape[] = {1, 1, 1, 3};
+  constexpr int64_t wrong_channels[] = {1, 1, 1, 4};
+  constexpr int64_t short_shape[] = {1, 1, 3};
+  constexpr int64_t overflowing[] = {1, 1 << 20, 1 << 20, 3};
+  const auto run = [&](const executorch::aten::Tensor& weight,
+                       executorch::aten::ArrayRef<int64_t> shape) {
+    KernelRuntimeContext context;
+    auto out = i8.full_channels_last({1, 3, 2, 2}, 42);
+    cortex_m::native::quantized_depthwise_conv2d_s4_out(
+        context,
+        input,
+        weight,
+        std::nullopt,
+        unit,
+        no_padding,
+        unit,
+        1,
+        0,
+        0,
+        i32.full({3}, 1 << 30),
+        i32.zeros({3}),
+        -128,
+        127,
+        i8.zeros({0}),
+        shape,
+        out);
+    if (context.failure_state() != Error::Ok) {
+      EXPECT_TENSOR_EQ(out, i8.full_channels_last({1, 3, 2, 2}, 42));
+    }
+    return context.failure_state();
+  };
+  EXPECT_EQ(run(i8.zeros({3}), filter_shape), Error::InvalidArgument);
+  EXPECT_EQ(run(i8.zeros({1, 2}), filter_shape), Error::InvalidArgument);
+  EXPECT_EQ(run(i8.zeros({2}), wrong_channels), Error::InvalidArgument);
+  EXPECT_EQ(run(i8.zeros({2}), short_shape), Error::InvalidArgument);
+  EXPECT_EQ(run(i8.zeros({2}), overflowing), Error::InvalidArgument);
+}
+
+// cppcheck-suppress syntaxError
 TEST_F(Conv2dTest, TransposeOutputPaddingIncludesBiasAtUncoveredPositions) {
   auto input = i8.make({1, 1, 2, 1}, {1, 3});
   auto weight = i8.make({1, 1, 1, 1}, {2});

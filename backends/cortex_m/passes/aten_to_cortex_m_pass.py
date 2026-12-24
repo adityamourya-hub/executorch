@@ -284,11 +284,16 @@ def _get_batch_size_from_conv(conv_node: torch.fx.Node):
     return None
 
 
-def _is_packed_int4_linear(node: Node, weights_tensor: torch.Tensor | None) -> bool:
+def _has_int4_weights(node: Node, weights_tensor: torch.Tensor | None) -> bool:
+    """Whether node has int8 activations and symmetric weights that fit in int4."""
     weight_qparams = node.meta["input_qparams"][1]
+    weight_zps = (
+        weight_qparams.get_zp_per_channel()
+        if weight_qparams.per_channel
+        else [weight_qparams.zp]
+    )
     return (
-        not weight_qparams.per_channel
-        and weight_qparams.zp == 0
+        all(zp == 0 for zp in weight_zps)
         and weight_qparams.dtype == torch.int8
         and weight_qparams.qmin >= -8
         and weight_qparams.qmax <= 7
@@ -299,6 +304,13 @@ def _is_packed_int4_linear(node: Node, weights_tensor: torch.Tensor | None) -> b
         and weights_tensor.numel() > 0
         and weights_tensor.min().item() >= -8
         and weights_tensor.max().item() <= 7
+    )
+
+
+def _is_packed_int4_linear(node: Node, weights_tensor: torch.Tensor | None) -> bool:
+    # CMSIS-NN has no per-channel int4 fully connected kernel.
+    return not node.meta["input_qparams"][1].per_channel and _has_int4_weights(
+        node, weights_tensor
     )
 
 
@@ -573,9 +585,12 @@ def _get_convolution_replacement(
     # CMSIS-NN MVE already repacks these weights and runs regular convolution on
     # every inference. Emit that layout at export to avoid repeated repacking
     # and its scratch storage. The >8 limit covers both compiler thresholds.
+    # Int4 weights stay depthwise, the only convolution that can pack them.
     assert isinstance(dialect_pass, AtenToCortexMPass)
+    has_int4_weights = _has_int4_weights(node, param_weight_tensor)
     if (
         is_depthwise
+        and not has_int4_weights
         and dialect_pass.target_config.backend == cmsis_nn.Backend.MVE
         and in_channels == 1
         and out_channels > 8
@@ -600,6 +615,9 @@ def _get_convolution_replacement(
             node, dialect_pass, param_weight_tensor, use_depthwise_conv
         )
     )
+    use_int4_depthwise = use_depthwise_conv and has_int4_weights
+    if use_int4_depthwise:
+        prepared_weight = pack_int4(prepared_weight)
 
     with node.graph.inserting_after(weight):
         if bias is None and groups > 1:
@@ -668,6 +686,16 @@ def _get_convolution_replacement(
             output_qmax,
             scratch,
         )
+        if use_int4_depthwise:
+            return DialectNodeSpec(
+                (
+                    exir_ops.edge.cortex_m.quantized_depthwise_conv2d_s4_nhwc.default
+                    if explicit_nhwc
+                    else exir_ops.edge.cortex_m.quantized_depthwise_conv2d_s4.default
+                ),
+                depthwise_args,
+                {"filter_shape": logical_filter_shape},
+            )
         return DialectNodeSpec(
             (
                 exir_ops.edge.cortex_m.quantized_depthwise_conv2d_nhwc.default

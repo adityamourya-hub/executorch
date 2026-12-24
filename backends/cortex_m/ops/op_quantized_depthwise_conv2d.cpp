@@ -9,6 +9,8 @@
 
 #include <executorch/runtime/core/exec_aten/util/dim_order_util.h>
 
+#include <limits>
+
 #include "cortex_m_ops_common.h"
 
 namespace cortex_m {
@@ -31,10 +33,13 @@ bool validate_depthwise_conv2d_arguments(
     const int64_t depth_multiplier,
     const Tensor& requantize_multipliers,
     const Tensor& requantize_shifts,
+    const Int64ArrayRef filter_shape,
     ActivationLayout layout) {
-  if (input.dim() != kConvDim || weight.dim() != kConvDim ||
-      output.dim() != kConvDim) {
-    ET_LOG(Error, "quantized_depthwise_conv2d_out: tensors must be 4-D");
+  if (input.dim() != kConvDim || output.dim() != kConvDim ||
+      filter_shape.size() != kConvDim) {
+    ET_LOG(
+        Error,
+        "quantized_depthwise_conv2d_out: input, output and filter must be 4-D");
     context.fail(Error::InvalidArgument);
     return false;
   }
@@ -50,16 +55,16 @@ bool validate_depthwise_conv2d_arguments(
   }
 
   // Validate weight is in IHWO layout: [1, H, W, C_OUT]
-  if (weight.size(0) != 1) {
+  if (filter_shape[0] != 1) {
     ET_LOG(
         Error,
-        "quantized_depthwise_conv2d_out: weight dim 0 must be 1, got %zd",
-        weight.size(0));
+        "quantized_depthwise_conv2d_out: weight dim 0 must be 1, got %d",
+        static_cast<int>(filter_shape[0]));
     context.fail(Error::InvalidArgument);
     return false;
   }
 
-  const int64_t weight_output_channels = weight.size(3);
+  const int64_t weight_output_channels = filter_shape[3];
   const int64_t output_channels =
       output.size(layout == ActivationLayout::NHWCLogical ? 3 : 1);
   if (weight_output_channels != output_channels) {
@@ -147,9 +152,34 @@ bool validate_depthwise_conv2d_arguments(
 
   return true;
 }
+
+// Packed weights hold two signed int4 values per byte, low nibble first, for
+// the flattened IHWO filter_shape.
+bool validate_packed_weight(
+    KernelRuntimeContext& context,
+    const Tensor& weight,
+    const Int64ArrayRef filter_shape) {
+  bool valid = weight.dim() == 1 && filter_shape.size() == kConvDim;
+  int64_t count = 1;
+  for (size_t i = 0; valid && i < kConvDim; ++i) {
+    valid = filter_shape[i] > 0 &&
+        filter_shape[i] <= std::numeric_limits<int32_t>::max() / count;
+    if (valid) {
+      count *= filter_shape[i];
+    }
+  }
+  if (!valid || weight.numel() != count / 2 + count % 2) {
+    ET_LOG(
+        Error,
+        "quantized_depthwise_conv2d_s4_out: weight must be 1-D and hold two int4 values per byte for the 4-D filter_shape");
+    context.fail(Error::InvalidArgument);
+    return false;
+  }
+  return true;
+}
 } // namespace
 
-// cppcheck-suppress unusedFunction
+template <bool kPackedInt4>
 static Tensor& quantized_depthwise_conv2d_out_impl(
     KernelRuntimeContext& context,
     const Tensor& input,
@@ -166,8 +196,26 @@ static Tensor& quantized_depthwise_conv2d_out_impl(
     const int64_t activation_min,
     const int64_t activation_max,
     const Tensor& scratch,
+    const Int64ArrayRef packed_filter_shape,
     ActivationLayout layout,
     Tensor& out) {
+  int64_t weight_shape[kConvDim] = {};
+  Int64ArrayRef filter_shape = packed_filter_shape;
+  if constexpr (kPackedInt4) {
+    if (!validate_packed_weight(context, weight, filter_shape)) {
+      return out;
+    }
+  } else {
+    if (weight.dim() != kConvDim) {
+      ET_LOG(Error, "quantized_depthwise_conv2d_out: weight must be 4-D");
+      context.fail(Error::InvalidArgument);
+      return out;
+    }
+    for (int64_t i = 0; i < kConvDim; ++i) {
+      weight_shape[i] = weight.size(i);
+    }
+    filter_shape = Int64ArrayRef(weight_shape, kConvDim);
+  }
   if (!validate_depthwise_conv2d_arguments(
           context,
           input,
@@ -180,6 +228,7 @@ static Tensor& quantized_depthwise_conv2d_out_impl(
           depth_multiplier,
           requantize_multipliers,
           requantize_shifts,
+          filter_shape,
           layout)) {
     return out;
   }
@@ -194,8 +243,8 @@ static Tensor& quantized_depthwise_conv2d_out_impl(
 
   // Weight is in IHWO layout after permutation in the pass: [1, H, W, C_OUT]
   // For depthwise conv, this matches CMSIS-NN's expected format
-  const int32_t kernel_height = static_cast<int32_t>(weight.size(1));
-  const int32_t kernel_width = static_cast<int32_t>(weight.size(2));
+  const int32_t kernel_height = static_cast<int32_t>(filter_shape[1]);
+  const int32_t kernel_width = static_cast<int32_t>(filter_shape[2]);
 
   const int32_t output_channels = static_cast<int32_t>(
       out.size(layout == ActivationLayout::NHWCLogical ? 3 : 1));
@@ -251,9 +300,11 @@ static Tensor& quantized_depthwise_conv2d_out_impl(
   }
 
 #ifdef CORTEX_M_ENABLE_RUNTIME_CHECKS
-  const int32_t runtime_buffer_bytes =
-      arm_depthwise_conv_wrapper_s8_get_buffer_size(
-          &dw_conv_params, &input_dims, &filter_dims, &output_dims);
+  const int32_t runtime_buffer_bytes = kPackedInt4
+      ? arm_depthwise_conv_wrapper_s4_get_buffer_size(
+            &dw_conv_params, &input_dims, &filter_dims, &output_dims)
+      : arm_depthwise_conv_wrapper_s8_get_buffer_size(
+            &dw_conv_params, &input_dims, &filter_dims, &output_dims);
   if (runtime_buffer_bytes < 0) {
     ET_LOG(
         Error,
@@ -271,7 +322,9 @@ static Tensor& quantized_depthwise_conv2d_out_impl(
     return out;
   }
 #endif
-  const arm_cmsis_nn_status status = arm_depthwise_conv_wrapper_s8(
+  constexpr auto depthwise_conv = kPackedInt4 ? arm_depthwise_conv_wrapper_s4
+                                              : arm_depthwise_conv_wrapper_s8;
+  const arm_cmsis_nn_status status = depthwise_conv(
       &cmsis_context,
       &dw_conv_params,
       &quant_params,
@@ -287,7 +340,7 @@ static Tensor& quantized_depthwise_conv2d_out_impl(
   if (status != ARM_CMSIS_NN_SUCCESS) {
     ET_LOG(
         Error,
-        "quantized_depthwise_conv2d_out: arm_depthwise_conv_wrapper_s8 failed with status %d",
+        "quantized_depthwise_conv2d_out: CMSIS-NN failed with status %d",
         status);
     context.fail(Error::Internal);
   }
@@ -313,7 +366,7 @@ Tensor& quantized_depthwise_conv2d_out(
     const int64_t activation_max,
     const Tensor& scratch,
     Tensor& out) {
-  return quantized_depthwise_conv2d_out_impl(
+  return quantized_depthwise_conv2d_out_impl<false>(
       context,
       input,
       weight,
@@ -329,6 +382,7 @@ Tensor& quantized_depthwise_conv2d_out(
       activation_min,
       activation_max,
       scratch,
+      {},
       ActivationLayout::NCHWLogical,
       out);
 }
@@ -351,7 +405,7 @@ Tensor& quantized_depthwise_conv2d_nhwc_out(
     const int64_t activation_max,
     const Tensor& scratch,
     Tensor& out) {
-  return quantized_depthwise_conv2d_out_impl(
+  return quantized_depthwise_conv2d_out_impl<false>(
       context,
       input,
       weight,
@@ -367,6 +421,87 @@ Tensor& quantized_depthwise_conv2d_nhwc_out(
       activation_min,
       activation_max,
       scratch,
+      {},
+      ActivationLayout::NHWCLogical,
+      out);
+}
+
+// cppcheck-suppress unusedFunction
+Tensor& quantized_depthwise_conv2d_s4_out(
+    KernelRuntimeContext& context,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::optional<Tensor>& bias,
+    const Int64ArrayRef stride,
+    const Int64ArrayRef padding,
+    const Int64ArrayRef dilation,
+    const int64_t depth_multiplier,
+    const int64_t input_offset,
+    const int64_t output_offset,
+    const Tensor& requantize_multipliers,
+    const Tensor& requantize_shifts,
+    const int64_t activation_min,
+    const int64_t activation_max,
+    const Tensor& scratch,
+    const Int64ArrayRef filter_shape,
+    Tensor& out) {
+  return quantized_depthwise_conv2d_out_impl<true>(
+      context,
+      input,
+      weight,
+      bias,
+      stride,
+      padding,
+      dilation,
+      depth_multiplier,
+      input_offset,
+      output_offset,
+      requantize_multipliers,
+      requantize_shifts,
+      activation_min,
+      activation_max,
+      scratch,
+      filter_shape,
+      ActivationLayout::NCHWLogical,
+      out);
+}
+
+// cppcheck-suppress unusedFunction
+Tensor& quantized_depthwise_conv2d_s4_nhwc_out(
+    KernelRuntimeContext& context,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::optional<Tensor>& bias,
+    const Int64ArrayRef stride,
+    const Int64ArrayRef padding,
+    const Int64ArrayRef dilation,
+    const int64_t depth_multiplier,
+    const int64_t input_offset,
+    const int64_t output_offset,
+    const Tensor& requantize_multipliers,
+    const Tensor& requantize_shifts,
+    const int64_t activation_min,
+    const int64_t activation_max,
+    const Tensor& scratch,
+    const Int64ArrayRef filter_shape,
+    Tensor& out) {
+  return quantized_depthwise_conv2d_out_impl<true>(
+      context,
+      input,
+      weight,
+      bias,
+      stride,
+      padding,
+      dilation,
+      depth_multiplier,
+      input_offset,
+      output_offset,
+      requantize_multipliers,
+      requantize_shifts,
+      activation_min,
+      activation_max,
+      scratch,
+      filter_shape,
       ActivationLayout::NHWCLogical,
       out);
 }

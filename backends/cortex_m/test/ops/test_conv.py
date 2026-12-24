@@ -8,13 +8,21 @@ import pytest
 import torch
 from executorch.backends.arm.test.common import parametrize, xfail_type
 from executorch.backends.cortex_m.library import cmsis_nn
+from executorch.backends.cortex_m.passes.scratch_buffer_sizes import (
+    required_cmsis_nn_buffer_sizes,
+)
+from executorch.backends.cortex_m.quantizer import INT4_PER_CHANNEL_CONFIG
+from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
 from executorch.backends.cortex_m.target_config import CortexM, CortexMTargetConfig
 from executorch.backends.cortex_m.test.tester import (
+    CortexMRunPasses,
     CortexMTester,
     McuTestCase,
     ramp_tensor,
 )
-from executorch.backends.test.harness.stages import StageType
+from executorch.backends.cortex_m.utils import pack_int4, unpack_int4
+from executorch.backends.test.harness.stages import Quantize, StageType
+from executorch.backends.transforms.utils import get_param_tensor
 from executorch.exir.dialects._ops import ops as exir_ops
 
 
@@ -429,3 +437,158 @@ def test_implementation_single_channel_dispatch(out_channels, cortex_m_target):
     CortexMTester(model, inputs, target_config=cortex_m_target).test_implementation(
         qtol=1
     )
+
+
+def _int4_conv_tester(model, inputs, target_config, use_explicit_layout=False):
+    tester = CortexMTester(model, inputs, target_config=target_config)
+    quantizer = CortexMQuantizer(
+        use_explicit_layout=use_explicit_layout
+    ).set_node_target(torch.ops.aten.conv2d.default, INT4_PER_CHANNEL_CONFIG)
+    tester.quantize(Quantize(quantizer, calibration_samples=[inputs]))
+    return (
+        tester.export()
+        .to_edge()
+        .run_passes(
+            CortexMRunPasses(
+                target_config=target_config, use_explicit_layout=use_explicit_layout
+            )
+        )
+    )
+
+
+def _conv_nodes(tester):
+    graph = tester.get_artifact(StageType.RUN_PASSES).exported_program().graph
+    return [
+        node
+        for node in graph.nodes
+        if node.op == "call_function" and "conv2d" in str(node.target)
+    ]
+
+
+def _channels_last_input(channels, height=9, width=8, batch=1):
+    return (
+        torch.randn(batch, channels, height, width).to(
+            memory_format=torch.channels_last
+        ),
+    )
+
+
+# in_channels, multiplier, kernel, and Conv2d keyword arguments. Odd channel
+# counts make consecutive kernel positions start in different nibbles. 19
+# channels exceed one MVE vector.
+int4_depthwise_cases = {
+    "even_channels": (4, 1, 3, {}),
+    "odd_channels": (5, 1, 3, {"padding": 1}),
+    "no_bias": (5, 1, 3, {"bias": False}),
+    "wide": (19, 1, 3, {"padding": 1, "stride": 2}),
+    "asymmetric_kernel": (3, 1, (1, 5), {"padding": (0, 2), "stride": (2, 1)}),
+    "multiplier_even": (3, 2, 3, {"padding": 1}),
+    "multiplier_odd": (3, 3, 3, {"padding": 1}),
+    "single_channel": (1, 9, 3, {}),
+}
+# The Python reference op cannot run dilated depthwise convolutions, for int8
+# weights either, so only the on-target test covers them.
+int4_depthwise_implementation_cases = {
+    **int4_depthwise_cases,
+    "dilation": (5, 1, 3, {"dilation": 2}),
+}
+
+
+@pytest.mark.parametrize("use_explicit_layout", [False, True])
+@parametrize("test_case", int4_depthwise_cases)
+def test_dialect_int4_depthwise(test_case, use_explicit_layout, cortex_m_target):
+    channels, multiplier, kernel, kwargs = test_case
+    out_channels = channels * multiplier
+    model = torch.nn.Conv2d(
+        channels, out_channels, kernel, groups=channels, **kwargs
+    ).eval()
+    inputs = (
+        (torch.randn(1, channels, 9, 8),)
+        if use_explicit_layout
+        else _channels_last_input(channels)
+    )
+    tester = _int4_conv_tester(model, inputs, cortex_m_target, use_explicit_layout)
+    tester.run_method_and_compare_outputs(inputs=inputs, qtol=1)
+
+    [conv] = _conv_nodes(tester)
+    ops = exir_ops.edge.cortex_m
+    assert conv.target == (
+        ops.quantized_depthwise_conv2d_s4_nhwc.default
+        if use_explicit_layout
+        else ops.quantized_depthwise_conv2d_s4.default
+    )
+    filter_shape = list(conv.kwargs["filter_shape"])
+    assert filter_shape == [1, *model.kernel_size, out_channels]
+    program = tester.get_artifact(StageType.RUN_PASSES).exported_program()
+    packed = get_param_tensor(program, conv.args[1])
+    assert packed.numel() == (model.weight.numel() + 1) // 2
+    weights = unpack_int4(packed, filter_shape)
+    # Per-channel scaling uses the full range of every filter.
+    assert weights.abs().amax(dim=(0, 1, 2)).eq(7).all()
+    # The planned scratch matches what the kernel asks for.
+    [scratch_size] = required_cmsis_nn_buffer_sizes(conv, cortex_m_target.backend)
+    assert conv.args[13].meta["val"].numel() == scratch_size
+
+
+@parametrize("test_case", int4_depthwise_implementation_cases)
+def test_implementation_int4_depthwise(test_case, cortex_m_target):
+    channels, multiplier, kernel, kwargs = test_case
+    model = torch.nn.Conv2d(
+        channels, channels * multiplier, kernel, groups=channels, **kwargs
+    ).eval()
+    inputs = _channels_last_input(channels)
+    tester = _int4_conv_tester(model, inputs, cortex_m_target)
+    tester.to_executorch().serialize()
+    tester.run_method_and_compare_outputs(inputs=inputs, qtol=1)
+
+
+def test_dialect_int4_config_packs_only_depthwise(cortex_m_target):
+    """The pointwise convolution cannot be packed, so it keeps int8 weights."""
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(6, 6, 3, padding=1, groups=6),
+        torch.nn.ReLU(),
+        torch.nn.Conv2d(6, 8, 1),
+    ).eval()
+    inputs = _channels_last_input(6)
+    tester = _int4_conv_tester(model, inputs, cortex_m_target)
+    tester.run_method_and_compare_outputs(inputs=inputs, qtol=1)
+    depthwise, pointwise = _conv_nodes(tester)
+    ops = exir_ops.edge.cortex_m
+    assert depthwise.target == ops.quantized_depthwise_conv2d_s4.default
+    assert "s4" not in str(pointwise.target)
+    program = tester.get_artifact(StageType.RUN_PASSES).exported_program()
+    assert get_param_tensor(program, pointwise.args[1]).abs().max() > 8
+
+
+def test_dialect_int4_config_batched_depthwise_keeps_int8(cortex_m_target):
+    """Only batch size 1 lowers to depthwise."""
+    model = torch.nn.Conv2d(4, 4, 3, groups=4).eval()
+    inputs = _channels_last_input(4, batch=2)
+    tester = _int4_conv_tester(model, inputs, cortex_m_target)
+    tester.run_method_and_compare_outputs(inputs=inputs, qtol=1)
+    [conv] = _conv_nodes(tester)
+    assert "depthwise" not in str(conv.target)
+    program = tester.get_artifact(StageType.RUN_PASSES).exported_program()
+    assert get_param_tensor(program, conv.args[1]).abs().max() > 8
+
+
+def test_int4_depthwise_rejects_wrong_filter_shape():
+    weight = pack_int4(torch.ones(1, 2, 2, 3, dtype=torch.int8))
+    with pytest.raises(ValueError, match="two int4 values per byte"):
+        torch.ops.cortex_m.quantized_depthwise_conv2d_s4.default(
+            torch.zeros(1, 3, 4, 4, dtype=torch.int8),
+            weight,
+            None,
+            [1, 1],
+            [0, 0],
+            [1, 1],
+            1,
+            0,
+            0,
+            torch.full((3,), 1 << 30, dtype=torch.int32),
+            torch.zeros(3, dtype=torch.int32),
+            -128,
+            127,
+            torch.empty(0, dtype=torch.int8),
+            filter_shape=[1, 3, 2, 3],
+        )

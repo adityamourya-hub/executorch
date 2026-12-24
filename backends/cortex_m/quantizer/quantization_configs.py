@@ -3,6 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 import operator
+from dataclasses import replace
 from typing import Any, Callable
 
 import torch
@@ -31,6 +32,16 @@ INT4_WEIGHT_PER_TENSOR_QSPEC = QuantizationSpec(
     dtype=torch.int8,
     observer_or_fake_quant_ctr=MinMaxObserver,
     qscheme=torch.per_tensor_symmetric,
+)
+
+# Symmetric [-7, 7], like the per-channel a8w4 config of the Arm backend.
+INT4_WEIGHT_PER_CHANNEL_QSPEC = QuantizationSpec(
+    quant_min=-7,
+    quant_max=7,
+    dtype=torch.int8,
+    observer_or_fake_quant_ctr=PerChannelMinMaxObserver,
+    qscheme=torch.per_channel_symmetric,
+    ch_axis=0,
 )
 
 INT8_WEIGHT_PER_TENSOR_QSPEC = QuantizationSpec(
@@ -95,6 +106,11 @@ SOFTMAX_TARGETS = {
     torch.ops.aten.softmax.int,
 }
 
+CONV_TARGETS = {
+    torch.ops.aten.conv1d.default,
+    torch.ops.aten.conv2d.default,
+}
+
 CONV_TRANSPOSE_TARGETS = {
     torch.ops.aten.conv_transpose2d.input,
 }
@@ -113,6 +129,14 @@ POOL_FUSED_ACTIVATION_TARGETS = {
     torch.ops.aten.clamp.default,
     torch.ops.aten.clamp_.default,
 }
+
+
+def _lowers_to_depthwise(conv_node: Node) -> bool:
+    """Mirrors the depthwise check in AtenToCortexMPass: one input channel per
+    group and a batch size of 1."""
+    x, weight = conv_node.args[:2]
+    assert isinstance(x, Node) and isinstance(weight, Node)
+    return weight.meta["val"].shape[1] == 1 and x.meta["val"].shape[0] == 1
 
 
 class CortexMQuantizationConfig(QuantizationConfig):
@@ -181,6 +205,7 @@ class CortexMQuantizationConfig(QuantizationConfig):
         """
         Returns the configured weight quantization spec with the following cortex-m specific adjustments:
         - For conv transpose, returns the per-channel quantization spec with ch_axis=1 to match the IOHW weight format used by CMSIS-NN, instead of the default ch_axis=0
+        - For convolutions that do not lower to depthwise, widens int4 weights to int8, as only depthwise convolutions store them packed
         """
         weight_qspec = super().get_weight_qspec()
         if (
@@ -191,6 +216,18 @@ class CortexMQuantizationConfig(QuantizationConfig):
             and weight_qspec.dtype == torch.int8
         ):
             return INT8_WEIGHT_PER_CHANNEL_TRANSPOSE_QSPEC
+        if (
+            node is not None
+            and node.target in CONV_TARGETS
+            and isinstance(weight_qspec, QuantizationSpec)
+            and weight_qspec.dtype == torch.int8
+            and weight_qspec.quant_min is not None
+            and weight_qspec.quant_max is not None
+            and weight_qspec.quant_min >= -8
+            and weight_qspec.quant_max <= 7
+            and not _lowers_to_depthwise(node)
+        ):
+            return replace(weight_qspec, quant_min=None, quant_max=None)
         return weight_qspec
 
     def get_bias_qspec(
@@ -211,6 +248,15 @@ INT4_PER_TENSOR_CONFIG = CortexMQuantizationConfig(
     INT4_WEIGHT_PER_TENSOR_QSPEC,
     _get_int32_bias_qspec,
     f"{__name__}.INT4_PER_TENSOR_CONFIG",
+)
+
+
+INT4_PER_CHANNEL_CONFIG = CortexMQuantizationConfig(
+    INT8_ACTIVATION_PER_TENSOR_QSPEC,
+    INT8_ACTIVATION_PER_TENSOR_QSPEC,
+    INT4_WEIGHT_PER_CHANNEL_QSPEC,
+    _get_int32_per_channel_bias_qspec,
+    f"{__name__}.INT4_PER_CHANNEL_CONFIG",
 )
 
 
